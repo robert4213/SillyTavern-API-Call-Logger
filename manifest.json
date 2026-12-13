@@ -1,0 +1,9 @@
+{
+  "display_name": "API 请求记录器 (API Call Logger)",
+  "loading_order": 1,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "local",
+  "version": "0.1.0",
+  "auto_update": false
+}

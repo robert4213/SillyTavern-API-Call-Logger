@@ -1,5 +1,5 @@
 // 在真实浏览器（无头 Chrome）里跑的离线测试。只用假密钥和本地假服务器。
-import { ApiCallLogger, LogStore, exportJson } from '/ext/core.js';
+import { ApiCallLogger, LogStore, exportJson, detectLlmRequest } from '/ext/core.js';
 import { sendOpenAIRequest } from '/scripts/openai.js';
 import { generate as thGenerate } from '/scripts/extensions/third-party/JS-Slash-Runner/dist/index.js';
 import { call as otherExtCall } from '/scripts/extensions/third-party/OtherExt/index.js';
@@ -112,6 +112,13 @@ const iframeFetchCode = (tag, useParent = false) => `
   });`;
 
 // ================================================================ 测试
+
+await test('TauriTavern 内部 IPC 不算大模型请求', async () => {
+    const body = JSON.stringify({ model: 'gpt-4o', requests: [{ messages: [{ role: 'user', content: 'hi' }] }] });
+    check('ipc 数 token 不记录', detectLlmRequest('http://ipc.localhost/count_openai_tokens_batch', 'POST', body, location.href) === null);
+    check('ipc 生成流水线不重复记录', detectLlmRequest('http://ipc.localhost/start_chat_completion_stream', 'POST', JSON.stringify({ dto: { model: 'x', messages: [] } }), location.href) === null);
+    check('页面层生成接口照常识别', detectLlmRequest('/api/backends/chat-completions/generate', 'POST', '{}', location.href) === 'st-backend');
+});
 
 await test('非流式请求：完整记录、密钥脱敏、请求原样到达', async () => {
     const tag = newTag('plain');

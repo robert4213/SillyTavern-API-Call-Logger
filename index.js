@@ -1,8 +1,8 @@
 // API 请求记录器 —— SillyTavern 扩展入口
 // 加载时立即包装页面的 fetch / XMLHttpRequest（以及之后出现的同源 iframe），
-// 并在“扩展”设置里放一个面板：开关、列表、详情、筛选、导出、清空。
+// 并在“扩展”设置里放一个面板：开关、筛选、折叠列表、导出、清空；另有全屏浏览页（面板按钮或 /apilog 打开）。
 
-import { ApiCallLogger, LogStore, SOURCE_LABELS, exportJson } from './core.js';
+import { ApiCallLogger, LogStore, SOURCE_LABELS, exportJson, summarize } from './core.js';
 
 const MODULE = 'api_call_logger';
 const DEFAULTS = { enabled: true, maxRecords: 500, maxMB: 50, maxFieldKB: 4096, captureStack: true };
@@ -49,7 +49,8 @@ const el = (tag, attrs = {}, ...kids) => {
     return n;
 };
 
-const state = { source: '', keyword: '', rows: [], open: false };
+// 面板和全屏浏览页共用同一套列表：每条记录默认折叠成一行，点开才读取并显示详情。
+const PAGE_SIZE = 100;
 
 function fmtTime(ts) {
     const d = new Date(ts);
@@ -57,56 +58,28 @@ function fmtTime(ts) {
     return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 function fmtTokens(s) {
-    if (s.input == null && s.output == null) return '—';
-    return `${s.input ?? '?'} / ${s.output ?? '?'}`;
+    if (s.input == null && s.output == null) return '';
+    return `${s.input ?? '?'}→${s.output ?? '?'} tok`;
+}
+function oneLine(s, n) {
+    const t = String(s || '').replace(/\s+/g, ' ').trim();
+    return t.length > n ? t.slice(0, n) + '…' : t;
 }
 
-async function loadRows() {
-    const kw = state.keyword.trim().toLowerCase();
+/** 按筛选条件读出摘要行，最新的在前。 */
+async function loadRows(f) {
+    const kw = (f.keyword || '').trim().toLowerCase();
     let rows;
     if (kw) {
         const all = await logger.store.listRecords();
-        rows = all.filter(r => JSON.stringify(r).toLowerCase().includes(kw)).map(r => ({
-            id: r.id, ts: r.ts, source: r.source, sourceLabel: r.sourceLabel, model: r.model, status: r.status, ok: r.ok,
-            input: r.usage?.input ?? null, output: r.usage?.output ?? null, durationMs: r.durationMs, error: r.error,
-            preview: '', stream: r.stream,
-        }));
+        rows = all.filter(r => JSON.stringify(r).toLowerCase().includes(kw)).map(summarize);
     } else {
         rows = await logger.store.listSummaries();
     }
-    if (state.source) rows = rows.filter(r => r.source === state.source);
+    if (f.source) rows = rows.filter(r => r.source === f.source);
+    if (f.failedOnly) rows = rows.filter(r => !r.ok);
     rows.sort((a, b) => b.id - a.id);
-    state.rows = rows;
     return rows;
-}
-
-function renderList(container) {
-    loadRows().then(rows => {
-        container.replaceChildren();
-        if (!rows.length) {
-            container.append(el('div', { class: 'acl-empty' }, '还没有记录。发一条消息或触发一次 MVU 解析后再刷新。'));
-            return;
-        }
-        const table = el('table', { class: 'acl-table' },
-            el('thead', {}, el('tr', {}, ['时间', '发起方', '模型', '状态', 'Token 入/出', '耗时'].map(h => el('th', {}, h)))));
-        const tb = el('tbody');
-        for (const r of rows.slice(0, 500)) {
-            const status = r.error ? (r.status ? `${r.status} ✗` : '失败') : (r.status ?? '…');
-            tb.append(el('tr', { class: r.ok ? '' : 'acl-bad', title: r.error || r.preview || '', onclick: () => openDetail(r.id) },
-                el('td', {}, fmtTime(r.ts)),
-                el('td', {}, r.sourceLabel || SOURCE_LABELS[r.source] || r.source),
-                el('td', { class: 'acl-model' }, r.model || '—'),
-                el('td', {}, String(status) + (r.stream ? ' ⇶' : '')),
-                el('td', {}, fmtTokens(r)),
-                el('td', {}, r.durationMs != null ? `${(r.durationMs / 1000).toFixed(1)}s` : '—'),
-            ));
-        }
-        table.append(tb);
-        container.append(table);
-        if (rows.length > 500) container.append(el('div', { class: 'acl-empty' }, `只显示最新 500 条（共 ${rows.length} 条）。`));
-    }).catch(e => {
-        container.replaceChildren(el('div', { class: 'acl-empty' }, '读取记录失败：' + (e?.message || e)));
-    });
 }
 
 function pre(text) {
@@ -118,26 +91,35 @@ function section(title, content, open = false) {
     return d;
 }
 
+/** 提示词消息：每条消息也折叠，标题行带角色、字数和开头一段。 */
 function messagesView(body) {
     const msgs = Array.isArray(body?.messages) ? body.messages
         : Array.isArray(body?.contents) ? body.contents.map(c => ({ role: c.role, content: (c.parts || []).map(p => p.text ?? JSON.stringify(p)).join('') }))
             : null;
     if (!msgs) return null;
     const wrap = el('div', { class: 'acl-msgs' });
+    const one = (label, content) => {
+        const d = el('details', { class: 'acl-msg' },
+            el('summary', {}, el('span', { class: 'acl-role' }, label), el('span', { class: 'acl-dim' }, ` · ${content.length} 字 · ${oneLine(content, 80)}`)));
+        // 正文等展开时再放进去，几百条长消息也不卡
+        d.addEventListener('toggle', () => { if (d.open && d.childElementCount === 1) d.append(pre(content)); });
+        return d;
+    };
     const sys = body?.system ?? body?.systemInstruction;
-    if (sys) wrap.append(el('div', { class: 'acl-msg' }, el('div', { class: 'acl-role' }, 'system（顶层）'), pre(typeof sys === 'string' ? sys : JSON.stringify(sys, null, 2))));
+    if (sys) wrap.append(one('system（顶层）', typeof sys === 'string' ? sys : JSON.stringify(sys, null, 2)));
     msgs.forEach((m, i) => {
         const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content, null, 2);
-        wrap.append(el('div', { class: 'acl-msg' }, el('div', { class: 'acl-role' }, `#${i} ${m.role ?? ''}${m.name ? ` (${m.name})` : ''} · ${content.length} 字`), pre(content)));
+        wrap.append(one(`#${i} ${m.role ?? ''}${m.name ? ` (${m.name})` : ''}`, content));
     });
-    return wrap;
+    const all = open => wrap.querySelectorAll('details.acl-msg').forEach(d => { if (d.open !== open) { d.open = open; d.dispatchEvent(new Event('toggle')); } });
+    return el('div', {},
+        el('div', { class: 'acl-row' },
+            el('button', { class: 'menu_button acl-small', onclick: () => all(true) }, '全部展开'),
+            el('button', { class: 'menu_button acl-small', onclick: () => all(false) }, '全部折叠')),
+        wrap);
 }
 
-async function openDetail(id) {
-    const r = await logger.store.get(id);
-    if (!r) return;
-    const close = () => overlay.remove();
-    const copyBtn = el('button', { class: 'menu_button', onclick: () => navigator.clipboard?.writeText(JSON.stringify(r, null, 2)) }, '复制整条 JSON');
+function detailView(r) {
     const usage = r.usage ? `输入 ${r.usage.input ?? '?'} / 输出 ${r.usage.output ?? '?'} / 合计 ${r.usage.total ?? '?'}` : '响应里没有 usage';
     const info = el('div', { class: 'acl-info' },
         el('div', {}, el('b', {}, '时间：'), new Date(r.ts).toLocaleString()),
@@ -152,40 +134,151 @@ async function openDetail(id) {
         r.truncated ? el('div', { class: 'acl-dim' }, '注意：部分内容超过单字段上限，已截断。') : null,
     );
     const msgs = messagesView(r.requestBody);
-    const body = el('div', { class: 'acl-modal-body' },
+    const nMsgs = (r.requestBody?.messages || r.requestBody?.contents || []).length;
+    return el('div', { class: 'acl-detail' },
+        el('div', { class: 'acl-row' },
+            el('button', { class: 'menu_button acl-small', onclick: () => navigator.clipboard?.writeText(JSON.stringify(r, null, 2)) }, '复制整条 JSON')),
         info,
-        msgs ? section(`提示词消息（${(r.requestBody.messages || r.requestBody.contents).length} 条）`, msgs, true) : null,
-        section('回复正文（流式已拼接）', pre(r.responseText || '（空）'), true),
+        r.error && r.responseBody != null ? section('原始响应（报错内容）', pre(r.responseBody), true) : null,
+        section('回复正文（流式已拼接）', pre(r.responseText || '（空）'), !r.error),
         r.reasoningText ? section('思考内容', pre(r.reasoningText)) : null,
+        msgs ? section(`提示词消息（${nMsgs} 条）`, msgs) : null,
         section('完整请求体（密钥类字段已删除）', pre(r.requestBody)),
         section('请求头（密钥类请求头已删除）', pre(r.requestHeaders)),
         r.rawChunks ? section(`原始流式片段（${r.rawChunks.length} 段${r.rawChunksTruncated ? '，已截断' : ''}）`, pre(r.rawChunks.join(''))) : null,
-        r.responseBody != null ? section('原始响应', pre(r.responseBody)) : null,
+        r.responseBody != null && !r.error ? section('原始响应', pre(r.responseBody)) : null,
         section('响应头', pre(r.responseHeaders)),
         r.fetchWrappers?.length ? section(`fetch 包装层（${r.fetchWrappers.length} 层：别的脚本给 fetch 套的壳；记录到的是穿过它们之后真正发出的请求）`, pre(r.fetchWrappers.join('\n'))) : null,
         r.stack ? section('调用栈（用于判断发起方）', pre(r.stack)) : null,
     );
-    const overlay = el('div', { class: 'acl-overlay', onclick: e => { if (e.target === overlay) close(); } },
-        el('div', { class: 'acl-modal' },
-            el('div', { class: 'acl-modal-head' }, el('b', {}, `请求详情 #${r.id}`), el('span', { class: 'acl-spacer' }), copyBtn, el('button', { class: 'menu_button', onclick: close }, '关闭')),
-            body));
-    document.body.append(overlay);
 }
 
-async function doExport() {
-    const ids = new Set(state.rows.map(r => r.id));
-    const all = await logger.store.listRecords();
-    const picked = all.filter(r => ids.has(r.id)).sort((a, b) => a.id - b.id);
-    const blob = new Blob([exportJson(picked)], { type: 'application/json' });
-    const a = el('a', { href: URL.createObjectURL(blob), download: `api-call-log-${new Date().toISOString().replace(/[:.]/g, '-')}.json` });
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+/** 一条记录：折叠时一行摘要，展开时读取完整记录。 */
+function itemView(s, expanded) {
+    const status = s.error ? (s.status ? `${s.status} ✗` : '失败') : (s.status ?? '…');
+    const d = el('details', { class: 'acl-item' + (s.ok ? '' : ' acl-bad'), 'data-id': s.id },
+        el('summary', {},
+            el('span', { class: 'acl-line' },
+                el('span', { class: 'acl-time' }, fmtTime(s.ts)),
+                el('span', { class: 'acl-status' }, String(status) + (s.stream ? ' ⇶' : '')),
+                el('span', { class: 'acl-src' }, s.sourceLabel || SOURCE_LABELS[s.source] || s.source),
+                el('span', { class: 'acl-model' }, s.model || '—'),
+                el('span', { class: 'acl-dim' }, fmtTokens(s)),
+                el('span', { class: 'acl-dim' }, s.durationMs != null ? `${(s.durationMs / 1000).toFixed(1)}s` : '')),
+            s.error ? el('span', { class: 'acl-sub acl-err' }, oneLine(s.error, 160))
+                : (s.preview || s.responsePreview) ? el('span', { class: 'acl-sub acl-dim' }, oneLine(s.preview ? '问：' + s.preview : '答：' + s.responsePreview, 160)) : null));
+    const body = el('div', { class: 'acl-item-body' });
+    d.append(body);
+    d.addEventListener('toggle', () => {
+        if (!d.open) return;
+        expanded.add(s.id);
+        if (body.childElementCount) return;
+        body.append(el('div', { class: 'acl-dim' }, '读取中…'));
+        logger.store.get(s.id).then(r => body.replaceChildren(r ? detailView(r) : el('div', { class: 'acl-dim' }, '这条记录已被清理。')))
+            .catch(e => body.replaceChildren(el('div', { class: 'acl-err' }, '读取失败：' + (e?.message || e))));
+    });
+    d.addEventListener('toggle', () => { if (!d.open) expanded.delete(s.id); });
+    if (expanded.has(s.id)) d.open = true;
+    return d;
 }
+
+/** 可复用的记录列表：带筛选状态、分页、刷新时保留已展开的条目。 */
+function createList() {
+    const f = { source: '', keyword: '', failedOnly: false };
+    const expanded = new Set();
+    const container = el('div', { class: 'acl-list' });
+    let rows = [], shown = 0, seq = 0;
+
+    const more = () => {
+        const next = rows.slice(shown, shown + PAGE_SIZE);
+        container.querySelector('.acl-more')?.remove();
+        for (const s of next) container.append(itemView(s, expanded));
+        shown += next.length;
+        if (shown < rows.length) container.append(el('button', { class: 'menu_button acl-more', onclick: more }, `再显示 ${Math.min(PAGE_SIZE, rows.length - shown)} 条（共 ${rows.length} 条）`));
+    };
+    const refresh = () => {
+        const my = ++seq;
+        return loadRows(f).then(r => {
+            if (my !== seq) return;
+            rows = r; shown = 0;
+            container.replaceChildren();
+            if (!rows.length) {
+                container.append(el('div', { class: 'acl-empty' }, f.keyword || f.source || f.failedOnly ? '没有符合条件的记录。' : '还没有记录。发一条消息或触发一次 MVU 解析后再刷新。'));
+                return;
+            }
+            container.append(el('div', { class: 'acl-dim acl-count' }, `共 ${rows.length} 条，失败 ${rows.filter(x => !x.ok).length} 条。点一行展开详情。`));
+            more();
+        }).catch(e => {
+            container.replaceChildren(el('div', { class: 'acl-empty' }, '读取记录失败：' + (e?.message || e)));
+        });
+    };
+
+    const sourceSel = el('select', { class: 'text_pole', onchange: e => { f.source = e.target.value; refresh(); } },
+        el('option', { value: '' }, '全部发起方'),
+        Object.entries(SOURCE_LABELS).map(([k, v]) => el('option', { value: k }, v)));
+    let kwTimer;
+    const kw = el('input', { type: 'search', class: 'text_pole', placeholder: '关键字（搜索全文）', oninput: e => {
+        clearTimeout(kwTimer); kwTimer = setTimeout(() => { f.keyword = e.target.value; refresh(); }, 300);
+    } });
+    const failed = el('input', { type: 'checkbox', onchange: e => { f.failedOnly = e.target.checked; refresh(); } });
+    const collapseAll = () => { expanded.clear(); container.querySelectorAll('details.acl-item[open]').forEach(d => { d.open = false; }); };
+
+    const exportRows = async () => {
+        const ids = new Set(rows.map(r => r.id));
+        const all = await logger.store.listRecords();
+        const picked = all.filter(r => ids.has(r.id)).sort((a, b) => a.id - b.id);
+        const blob = new Blob([exportJson(picked)], { type: 'application/json' });
+        const a = el('a', { href: URL.createObjectURL(blob), download: `api-call-log-${new Date().toISOString().replace(/[:.]/g, '-')}.json` });
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    };
+
+    const toolbar = el('div', { class: 'acl-toolbar' },
+        el('div', { class: 'acl-row' }, sourceSel, kw,
+            el('label', { class: 'checkbox_label' }, failed, '只看失败')),
+        el('div', { class: 'acl-row' },
+            el('button', { class: 'menu_button', onclick: refresh }, '刷新'),
+            el('button', { class: 'menu_button', onclick: collapseAll }, '全部折叠'),
+            el('button', { class: 'menu_button', onclick: () => exportRows().catch(e => alert('导出失败：' + e.message)) }, '导出当前列表 JSON'),
+            el('button', { class: 'menu_button acl-danger', onclick: async () => {
+                if (!confirm('确定清空全部请求记录？此操作不能撤销。')) return;
+                await logger.store.clear(); expanded.clear(); refresh();
+            } }, '清空')));
+
+    return { toolbar, container, refresh };
+}
+
+// ---------------------------------------------------------------- 全屏浏览页
+
+let page = null;
+function openPage() {
+    if (page) { page.list.refresh(); return; }
+    const list = createList();
+    const close = () => { page?.root.remove(); document.removeEventListener('keydown', onKey, true); page = null; };
+    const onKey = e => {
+        if (e.key !== 'Escape' || !page) return;
+        e.stopPropagation(); close();
+    };
+    const root = el('div', { class: 'acl-page', id: 'api_call_logger_page' },
+        el('div', { class: 'acl-page-head' },
+            el('b', {}, 'API 请求记录'), el('span', { class: 'acl-spacer' }),
+            el('button', { class: 'menu_button', onclick: close, title: 'Esc' }, '关闭')),
+        list.toolbar,
+        list.container);
+    document.body.append(root);
+    document.addEventListener('keydown', onKey, true);
+    page = { root, list };
+    list.refresh();
+}
+
+// ---------------------------------------------------------------- 扩展设置里的面板
+
+const state = { open: false };
 
 function buildPanel() {
     const s = getSettings();
-    const list = el('div', { class: 'acl-list' });
-    const refresh = () => renderList(list);
+    const list = createList();
+    const refresh = list.refresh;
 
     const num = (key, label, min, max) => el('label', { class: 'acl-num' }, label,
         el('input', { type: 'number', class: 'text_pole', min, max, value: s[key], onchange: e => {
@@ -199,29 +292,16 @@ function buildPanel() {
     const stack = el('input', { type: 'checkbox', onchange: e => { s.captureStack = e.target.checked; saveSettings(); } });
     stack.checked = !!s.captureStack;
 
-    const sourceSel = el('select', { class: 'text_pole', onchange: e => { state.source = e.target.value; refresh(); } },
-        el('option', { value: '' }, '全部发起方'),
-        Object.entries(SOURCE_LABELS).map(([k, v]) => el('option', { value: k }, v)));
-    let kwTimer;
-    const kw = el('input', { type: 'search', class: 'text_pole', placeholder: '关键字（搜索全文）', oninput: e => {
-        clearTimeout(kwTimer); kwTimer = setTimeout(() => { state.keyword = e.target.value; refresh(); }, 300);
-    } });
-
     const content = el('div', { class: 'inline-drawer-content acl-panel' },
         el('div', { class: 'acl-row' },
             el('label', { class: 'checkbox_label' }, enabled, '记录大模型请求'),
             el('label', { class: 'checkbox_label', title: '用调用栈判断是谁发的请求；关掉会稍微省一点性能，但发起方判断会变粗' }, stack, '记录调用栈')),
         el('div', { class: 'acl-row' }, num('maxRecords', '最多条数', 10, 10000), num('maxMB', '最大体积 MB', 1, 1024)),
-        el('div', { class: 'acl-row' }, sourceSel, kw),
         el('div', { class: 'acl-row' },
-            el('button', { class: 'menu_button', onclick: refresh }, '刷新'),
-            el('button', { class: 'menu_button', onclick: () => doExport().catch(e => alert('导出失败：' + e.message)) }, '导出当前列表 JSON'),
-            el('button', { class: 'menu_button acl-danger', onclick: async () => {
-                if (!confirm('确定清空全部请求记录？此操作不能撤销。')) return;
-                await logger.store.clear(); refresh();
-            } }, '清空')),
+            el('button', { class: 'menu_button acl-open-page', onclick: openPage }, '打开全屏浏览页')),
         el('div', { class: 'acl-dim' }, '密钥、密码类请求头和字段在保存前整项删除，记录、详情和导出里都不会出现。'),
-        list);
+        list.toolbar,
+        list.container);
 
     const root = el('div', { class: 'acl-settings', id: 'api_call_logger_settings' },
         el('div', { class: 'inline-drawer' },
@@ -232,17 +312,33 @@ function buildPanel() {
 
     let t;
     logger.addEventListener('record', () => {
-        if (!state.open) return;
-        clearTimeout(t); t = setTimeout(refresh, 400);
+        clearTimeout(t);
+        t = setTimeout(() => { if (state.open) refresh(); page?.list.refresh(); }, 400);
     });
     return root;
 }
+
+/** 斜杠命令 /apilog：直接打开浏览页。 */
+function registerCommand() {
+    const c = ctx();
+    try {
+        if (c?.SlashCommandParser?.addCommandObject && c.SlashCommand?.fromProps) {
+            c.SlashCommandParser.addCommandObject(c.SlashCommand.fromProps({
+                name: 'apilog', callback: () => { openPage(); return ''; }, helpString: '打开 API 请求记录浏览页',
+            }));
+        } else if (typeof c?.registerSlashCommand === 'function') {
+            c.registerSlashCommand('apilog', () => { openPage(); return ''; }, [], '打开 API 请求记录浏览页', true, true);
+        }
+    } catch (e) { console.debug('[api-call-logger] 注册 /apilog 失败', e); }
+}
+globalThis.__apiCallLoggerOpenPage = openPage;
 
 function mountPanel() {
     if (document.getElementById('api_call_logger_settings')) return;
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!host) return false;
     host.append(buildPanel());
+    registerCommand();
     return true;
 }
 

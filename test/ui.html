@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>api-call-logger 界面预览</title>
+<link rel="stylesheet" href="/ext/style.css">
+<style>body { background: #222; color: #ddd; font-family: sans-serif; } .menu_button { cursor: pointer; } #extensions_settings { width: 520px; }</style>
+</head>
+<body>
+<p>界面预览：用假数据填充列表（node test/server.mjs 启动后打开 /test/ui.html）。</p>
+<div id="extensions_settings"></div>
+<script type="module">
+import { summarize } from '/ext/core.js';
+await import('/ext/index.js');
+const store = globalThis.__apiCallLogger.store;
+await store.clear();
+const now = Date.now();
+const mk = (id, extra) => {
+    const r = Object.assign({
+        id, ts: now - (20 - id) * 60000, time: new Date(now - (20 - id) * 60000).toISOString(),
+        source: 'st-main', sourceLabel: '酒馆主生成', sourceReason: '调用栈里有 scripts/openai.js', realm: 'top', transport: 'fetch',
+        method: 'POST', url: '/api/backends/chat-completions/generate', api: 'st-backend', model: 'google/gemini-4-argon',
+        status: 200, statusText: 'OK', ok: true, stream: true, ttfbMs: 900, durationMs: 42000 + id * 1000,
+        usage: { input: 30000 + id, output: 1500, total: 31500 + id }, finishReason: 'stop',
+        requestHeaders: { 'content-type': 'application/json' },
+        requestBody: { model: 'google/gemini-4-argon', stream: true, messages: Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : (i ? 'user' : 'system'), content: `第 ${i} 条消息。`.repeat(30) })) },
+        responseText: '回复正文……'.repeat(50), responseHeaders: { 'content-type': 'text/event-stream' }, size: 50000,
+    }, extra);
+    return r;
+};
+for (let i = 1; i <= 12; i++) {
+    const extra = i === 9 ? { ok: false, status: 429, statusText: 'Too Many Requests', error: 'HTTP 429：Rate limit exceeded for google/gemini-4-argon', responseText: '', responseBody: '{"error":{"code":429,"message":"Rate limit exceeded"}}', usage: null }
+        : i % 4 === 0 ? { source: 'mvu', sourceLabel: 'MVU 额外解析', stream: false, model: 'deepseek/deepseek-v4' } : {};
+    const r = mk(i, extra);
+    await store.add(r, summarize(r), { maxRecords: 500, maxBytes: 1e9 });
+}
+document.querySelector('.inline-drawer-toggle').click();
+</script>
+</body></html>

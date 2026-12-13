@@ -143,6 +143,9 @@ export function detectLlmRequest(url, method, bodyText, baseHref) {
     if (String(method || 'GET').toUpperCase() !== 'POST') return null;
     let u;
     try { u = new URL(url, baseHref); } catch { return null; }
+    // TauriTavern 的内部 IPC（数 token、读写聊天、生成流水线等）。页面层的 /api/backends/... 请求已经记下了真正的生成，
+    // 这里再记就是重复或误报（数 token 的请求体里也有 model 和 messages）。
+    if (/^ipc\.localhost$/i.test(u.hostname) || u.protocol === 'ipc:' || u.protocol === 'tauri:') return null;
     const p = u.pathname;
     if (/\/api\/backends\/[^/]+\/generate(?:[-_/][^/]*)?\/?$/i.test(p) || /\/api\/horde\/generate-text/i.test(p)) return 'st-backend';
     if (/\/chat\/completions\/?$/i.test(p)) return 'openai';
